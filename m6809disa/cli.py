@@ -6,6 +6,7 @@ from pathlib import Path
 from .core import Disassembler6809
 from .formatter import format_classic
 from .utils import bit16hex
+from . import edtasm_profile   # add this
 
 def cmd_disasm(args: argparse.Namespace) -> None:
     data = Path(args.file).read_bytes()
@@ -13,7 +14,9 @@ def cmd_disasm(args: argparse.Namespace) -> None:
     start = int(args.start, 16)
     end   = int(args.end, 16)
 
-    disa = Disassembler6809(data, origin=origin)
+    profile = edtasm_profile if args.edtasm else None
+
+    disa = Disassembler6809(data, origin=origin, profile=profile)
     instrs = disa.disassemble_range(start, end)
 
     out_lines = [format_classic(i) for i in instrs]
@@ -52,8 +55,14 @@ def main(argv=None) -> None:
     p_dis.add_argument("--origin", default="C000", help="base load address (hex)")
     p_dis.add_argument("--start",  default="C000", help="start disassembly at (hex)")
     p_dis.add_argument("--end",    default="CFFF", help="end disassembly at (hex)")
+    p_dis.add_argument(
+        "--edtasm",
+        action="store_true",
+        help="Use EDTASM+ aware labeling/profile",
+    )
     p_dis.add_argument("-o", "--output", help="write listing to file")
     p_dis.set_defaults(func=cmd_disasm)
+    
 
     # dump
     p_dump = sub.add_parser("dump", help="hex dump")

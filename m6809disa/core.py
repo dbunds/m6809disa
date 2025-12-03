@@ -22,11 +22,12 @@ class Instruction:
     is_data: bool = False     # for future data/code detection
 
 class Disassembler6809:
-    def __init__(self, data: bytes, origin: int = 0x0000):
+    def __init__(self, data: bytes, origin: int = 0x0000, profile=None):
         self.data = data
         self.origin = origin
         self.labels: Dict[int, str] = {}
         self.instructions: List[Instruction] = []
+        self.profile = profile   # e.g. edtasm_profile module or None
 
     # ---------- core decode ----------
 
@@ -210,55 +211,73 @@ class Disassembler6809:
     # ---------- public API ----------
 
     def disassemble_range(self, start_addr: int, end_addr: int) -> List[Instruction]:
-        """
-        First pass: raw decode into Instruction list.
-        Second pass: generate labels and patch operands for branches/JSR/JMP.
-        Addresses are absolute (CPU addresses), not file offsets.
-        """
         pc = start_addr - self.origin
         end_pc = end_addr - self.origin
         instrs: List[Instruction] = []
         targets: set[int] = set()
+
+        branch_mnemonics = {
+            "BRA","BRN","BHI","BLS","BHS","BLO",
+            "BNE","BEQ","BVC","BVS","BPL","BMI",
+            "BGE","BLT","BGT","BLE","LBRA","LBSR",
+            "JSR","JMP","BSR","LBNE","LBEQ",
+        }
+
+        pc_rel_mnemonics = {"LEAX", "LEAU", "LDX", "LDY"}  # EDTASM loves PC-relative LEA
 
         # pass 1: decode and collect branch targets
         while pc < len(self.data) and pc <= end_pc:
             inst = self._decode_one(pc)
             instrs.append(inst)
 
-            # track branch/jsr targets for labeling
-            if inst.mnemonic in (
-                "BRA", "BRN", "BHI", "BLS", "BHS", "BLO",
-                "BNE", "BEQ", "BVC", "BVS", "BPL", "BMI",
-                "BGE", "BLT", "BGT", "BLE", "LBRA", "LBSR",
-                "JSR", "JMP", "BSR", "LBNE", "LBEQ",
-            ):
-                # operand_str may be like "$C123"
-                try:
-                    if inst.operand_str.startswith("$"):
-                        tgt = int(inst.operand_str[1:], 16)
+            # 1) classic branches / calls
+            if inst.mnemonic in branch_mnemonics:
+                op = inst.operand_str or ""
+                if op.startswith("$"):
+                    try:
+                        tgt = int(op[1:], 16)
                         targets.add(tgt)
-                except ValueError:
+                    except ValueError:
+                        pass
+
+            # 2) PC-relative LEA / LD* that embed targets like "8,PC($C0A6)"
+            if inst.mnemonic in pc_rel_mnemonics and "PC($" in (inst.operand_str or ""):
+                op = inst.operand_str
+                # find the substring inside the parentheses: PC($C0A6)
+                try:
+                    start = op.index("PC($") + 4
+                    end = op.index(")", start)
+                    hex_addr = op[start+1:end]  # skip leading '$'
+                    tgt = int(hex_addr, 16)
+                    targets.add(tgt)
+                except (ValueError, IndexError):
                     pass
 
             pc += inst.size
 
-        # assign labels
-        for i, tgt in enumerate(sorted(targets)):
+        # 3) If we have an EDTASM profile, add its known labels to targets
+        if self.profile is not None and hasattr(self.profile, "KNOWN_LABELS"):
+            for addr in self.profile.KNOWN_LABELS.keys():
+                targets.add(addr)
+
+        # assign auto labels
+        for tgt in sorted(targets):
             self.labels[tgt] = f"L{tgt:04X}"
 
-        # pass 2: patch in labels
+        # overlay profile label names if available
+        if self.profile is not None and hasattr(self.profile, "KNOWN_LABELS"):
+            for addr, name in self.profile.KNOWN_LABELS.items():
+                self.labels[addr] = name
+
+        # pass 2: apply labels to instructions
         for inst in instrs:
+            # attach label to instruction where applicable
             if inst.addr in self.labels:
                 inst.label = self.labels[inst.addr]
 
-            # replace numeric operand with label where applicable
-            if inst.mnemonic in (
-                "BRA", "BRN", "BHI", "BLS", "BHS", "BLO",
-                "BNE", "BEQ", "BVC", "BVS", "BPL", "BMI",
-                "BGE", "BLT", "BGT", "BLE", "LBRA", "LBSR",
-                "JSR", "JMP", "BSR", "LBNE", "LBEQ",
-            ):
-                op = inst.operand_str
+            # rewrite operands for control flow instructions to use labels
+            if inst.mnemonic in branch_mnemonics:
+                op = inst.operand_str or ""
                 if op.startswith("$"):
                     try:
                         tgt = int(op[1:], 16)
@@ -266,6 +285,16 @@ class Disassembler6809:
                             inst.operand_str = self.labels[tgt]
                     except ValueError:
                         pass
+
+            # optional: tag subsystem in comment if using EDTASM profile
+            if self.profile is not None and hasattr(self.profile, "get_subsystem_for"):
+                subsys = self.profile.get_subsystem_for(inst.addr)
+                if subsys:
+                    prefix = f"[{subsys}] "
+                    if inst.comment:
+                        inst.comment = prefix + inst.comment
+                    else:
+                        inst.comment = prefix
 
         self.instructions = instrs
         return instrs
